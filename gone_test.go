@@ -308,3 +308,34 @@ func TestEngineAnsweredAgainstRealClientErrors(t *testing.T) {
 		})
 	}
 }
+
+// A real outage rarely keeps one shape. An engine whose handler wedges first
+// and whose process dies later produces timeouts and then refusals, and `out`
+// runs from the first failing poll regardless of which. The reset therefore
+// lands at gone_sec counted from the wedge, not from the death -- by then the
+// listener is provably gone, which is all the reset claims. Pinning it keeps a
+// later "only count refusals toward out" refactor from silently postponing the
+// reset by the length of the wedge.
+func TestGoneCountsAMixedOutageAsOne(t *testing.T) {
+	t0 := time.Now()
+	w := newWatcher()
+	w.step(t0, serving, nil, goneStall, 0, gone, nil)
+
+	const begin = time.Second
+	// Phase one: the handler is wedged. Answers, so never a reset, and the
+	// verdict is a hang once stall_sec is past.
+	for _, since := range []time.Duration{0, goneStall + time.Second, gone - time.Minute} {
+		w.step(t0.Add(begin+since), metricsSnap{}, context.DeadlineExceeded, goneStall, 0, gone, nil)
+	}
+	if hung, _, _ := w.Hung(); !hung {
+		t.Fatal("a wedged handler must still be a hang just before gone_sec")
+	}
+
+	// Phase two: the process dies. The first refusal past gone_sec -- measured
+	// from the wedge, one minute ago in outage terms -- resets.
+	w.step(t0.Add(begin+gone), metricsSnap{}, unreachable, goneStall, 0, gone, nil)
+	hung, state, reason := w.Hung()
+	if hung || state != "gone" {
+		t.Fatalf("the mixed outage must reset at gone_sec, got hung=%v state=%s: %s", hung, state, reason)
+	}
+}

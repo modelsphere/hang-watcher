@@ -411,7 +411,15 @@ func (e *httpErr) Error() string { return "HTTP " + strconv.Itoa(e.code) }
 //   - a non-200 -- an upgrade moved /metrics, or auth was turned on;
 //   - a timeout -- the metrics handler itself is wedged.
 //
-// Only a connection-level failure (refused, no route, DNS) means the process is
+// A timeout is counted here even when it is the dial that ran out of time
+// (a dropped SYN, an unroutable address), which is not literally an answer.
+// That is deliberate: the two are indistinguishable from this side, and
+// guessing wrong in this direction only keeps the outage a hang, which is the
+// state that still gets the engine restarted. A sidecar scraping an engine
+// over localhost sees ECONNREFUSED from a loading engine, so the case the
+// reset exists for is not affected.
+//
+// Only a connection-level failure (refused, DNS) means the process is
 // gone, and only that may reset the watcher. A reset or EOF after the accept is
 // counted with them, even though a listener did answer: there is no way to tell
 // it from a half-open socket the kernel kept after the process died, and an

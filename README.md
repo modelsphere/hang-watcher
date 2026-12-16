@@ -125,7 +125,7 @@ the state. The next attempt repeats, once per model load, indefinitely. Only a
 human restarting the sidecar breaks the loop, and nothing about the pod looks
 wrong in the meantime.
 
-Only a **connection-level** failure counts -- refused, no route, DNS. A non-200
+Only a **connection-level** failure counts -- refused, DNS. A non-200
 or a scrape timeout proves the engine's HTTP layer is up and merely
 unscrapeable, which is wedged rather than gone, and wedged is what this sidecar
 exists to restart. The distinction matters because re-arming needs a successful
@@ -134,6 +134,11 @@ hand the decision to a `startupProbe` that Kubernetes disabled when the
 container first started, and nothing would restart the engine or raise the state
 again. A loading engine has no listener at all, so it refuses connections, which
 is exactly the case the reset is for.
+
+A *dial* timeout -- a dropped SYN, an unroutable address -- is counted with the
+answers rather than with the refusals, even though nothing answered. It cannot be
+told apart from a wedged handler from this side, and erring that way only keeps
+the outage a hang, which is the state that still restarts the engine.
 
 So after `gone_sec` of connection-level unreachability the watcher stops calling
 it a hang and drops back to the startup exemption: `/healthz` returns 200 and `startupProbe`
