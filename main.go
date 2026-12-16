@@ -48,6 +48,14 @@ type hotConfig struct {
 	// counters go backwards). Set 1 to effectively disable.
 	WarmupSec int `json:"warmup_sec"`
 
+	// How long the engine's /metrics may stay unreachable before the engine is
+	// treated as gone rather than hung. At that point the watcher drops back to
+	// the startup-exempt state, so /healthz reports healthy again and
+	// startupProbe owns the decision. Must exceed stall_sec; see the reset in
+	// watcher.go's step() for why holding a hang verdict indefinitely can
+	// deadlock the engine this sidecar watches.
+	GoneSec int `json:"gone_sec"`
+
 	// 日志快判(可选,默认关):配了 log_file 才启用。progress 停滞 >= log_stall_sec(默认 30s)
 	// 【且】引擎日志最近 log_window_sec 内出现过 log_hang_pattern → 直接判 hang,不必等满
 	// stall_sec(60s)。两个独立信号叠加,置信度够,判定更快。
@@ -83,7 +91,13 @@ func defaultHot() hotConfig {
 		// minutes forty of life for a ~27-minute reload. Missing a hang during
 		// these ten minutes is the cheaper mistake: readiness still takes the pod
 		// out of the endpoints, only the restart waits.
-		WarmupSec:      envInt("WARMUP_SEC", 600),
+		WarmupSec: envInt("WARMUP_SEC", 600),
+		// 1800s: long enough that it can only fire after a restart has plainly
+		// failed to bring the engine back -- a liveness kill lands ~10s after the
+		// hang verdict, so a healthy loop never reaches it -- and short enough to
+		// clear before a slow engine finishes loading and arms liveness again.
+		// The engine that prompted this took 59 minutes to load.
+		GoneSec:        envInt("GONE_SEC", 1800),
 		LogFile:        envOr("LOG_FILE", ""),
 		LogHangPattern: envOr("LOG_HANG_PATTERN", ""),
 		LogWindowSec:   envInt("LOG_WINDOW_SEC", 120),
@@ -129,6 +143,16 @@ func loadHot(path string, base hotConfig) hotConfig {
 	// Write 1 to actually disable it.
 	if cur.WarmupSec <= 0 {
 		cur.WarmupSec = base.WarmupSec
+	}
+	if cur.GoneSec <= 0 {
+		cur.GoneSec = base.GoneSec
+	}
+	// gone_sec at or below stall_sec would reset the state in the same poll that
+	// declares the hang, so no verdict could ever reach /healthz. Raise it rather
+	// than falling back to the default, which a large stall_sec would still sit
+	// above (ours runs at 600).
+	if cur.GoneSec <= cur.StallSec {
+		cur.GoneSec = 2 * cur.StallSec
 	}
 	if cur.ActiveProbePath == "" {
 		cur.ActiveProbePath = base.ActiveProbePath
@@ -233,7 +257,7 @@ func main() {
 	if fi, err := os.Stat(configFile); err == nil {
 		lastMtime = fi.ModTime() // 预置:首轮不再冗余重读,「热更」日志只在真改动时出
 	}
-	log.Printf("初始配置:poll=%ds stall=%ds timeout=%ds warmup=%ds 主动探测=%s 日志确认=%s", hot.PollIntervalSec, hot.StallSec, hot.MetricsTimeoutSec, hot.WarmupSec, probeDesc(hot), logDesc(hot))
+	log.Printf("初始配置:poll=%ds stall=%ds timeout=%ds warmup=%ds gone=%ds 主动探测=%s 日志确认=%s", hot.PollIntervalSec, hot.StallSec, hot.MetricsTimeoutSec, hot.WarmupSec, hot.GoneSec, probeDesc(hot), logDesc(hot))
 
 	// 日志二次确认(log_file 配了才启)。pattern/路径是启动期固定的,不参与热更 ——
 	// 换路径要滚 pod;窗口 log_window_sec 也在启动时定,想热调再说(改一行即可)。
@@ -305,7 +329,8 @@ func main() {
 		}
 		restartsBefore := w.engineRestarts()
 		w.step(time.Now(), snap, err, time.Duration(hot.StallSec)*time.Second,
-			time.Duration(hot.WarmupSec)*time.Second, makeActiveProbe(client, engineURL, hot))
+			time.Duration(hot.WarmupSec)*time.Second, time.Duration(hot.GoneSec)*time.Second,
+			makeActiveProbe(client, engineURL, hot))
 
 		if e, known := w.Engine(); known && e.Source != lastSource {
 			// Logged on change only. observed is the one worth a warning: its id

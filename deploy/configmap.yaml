@@ -26,6 +26,18 @@ data:
   #                      filling out -- while a restart costs a full model load.
   #                      Re-armed when the engine restarts (counters go
   #                      backwards). Set 1 to effectively disable.
+  # gone_sec           : how long /metrics may stay unreachable before the
+  #                      engine is treated as gone rather than hung. The
+  #                      watcher then resets to its startup exemption, so
+  #                      /healthz answers 200 and startupProbe owns the
+  #                      decision again. Without this the hang state can only
+  #                      be left through a successful scrape, which an engine
+  #                      that needs an hour to load cannot produce before the
+  #                      liveness probe reads the 503 and kills it -- once per
+  #                      model load, indefinitely. Always raised above
+  #                      stall_sec; detection is unaffected, since a liveness
+  #                      kill lands about ten seconds after the hang verdict
+  #                      and so long before this.
   #
   # active_probe_*     : before declaring a hang, ask the engine directly.
   #                      /health_generate (sglang) is bounded and cheap; for
@@ -69,6 +81,7 @@ data:
       "stall_sec": 30,
       "metrics_timeout_sec": 10,
       "warmup_sec": 600,
+      "gone_sec": 1800,
       "active_probe_enabled": true,
       "active_probe_path": "/health_generate",
       "active_probe_method": "GET",

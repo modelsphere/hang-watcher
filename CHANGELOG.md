@@ -8,6 +8,21 @@ of; the commit history for them was carried over, but the release tags were not.
 
 ## [Unreleased]
 
+### Fixed
+- **A long engine outage no longer latches `/healthz` 503 forever.** The hang
+  state could only be left through a successful `/metrics` scrape, and the
+  engine's `livenessProbe` points at `/healthz`, so a replacement engine was
+  killed as soon as its HTTP port opened -- before it was warm enough to serve
+  that scrape. Every restart repeated, once per model load, and only a human
+  restarting the sidecar broke the loop. After the new `gone_sec` (default
+  1800, always raised above `stall_sec`) the engine is treated as gone rather
+  than hung: the watcher returns to its startup exemption, answers 200, and
+  lets `startupProbe` own a loading engine again. The state is reported as
+  `gone` until a scrape succeeds, so a missing engine still reads differently
+  from one that has never been up. Detection is unchanged -- a liveness kill
+  lands about ten seconds after the hang verdict, far inside `gone_sec`.
+  Observed on an engine with a 59-minute model load.
+
 ### Added
 - **`GET /engine`: which engine instance is running and when it started**, for
   clients that share state with the engine and must notice a restart -- a

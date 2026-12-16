@@ -1,0 +1,174 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// The invariant this file exists for: the watcher must never reach a state
+// where it answers 503 forever without the engine ever getting a chance to
+// prove otherwise.
+//
+// /healthz backs the engine container's livenessProbe, and the only exit from
+// the hang state is one successful /metrics scrape. An engine that needs an
+// hour to load cannot produce one before liveness reads the latched 503 and
+// kills it, so every restart repeats -- once per model load, indefinitely.
+
+const (
+	goneStall = 60 * time.Second
+	gone      = 30 * time.Minute
+	engLoad   = 59 * time.Minute // how long the replacement takes to serve /metrics
+)
+
+var unreachable = errors.New("connection refused")
+
+// serving is a scrape that succeeded.
+var serving = metricsSnap{tp: 100, haveTP: true}
+
+// outage drives polls across an engine that is not answering, from `from` to
+// `to` inclusive of the start, and returns the watcher.
+func outage(w *watcher, t0 time.Time, from, to, every time.Duration, goneAfter time.Duration) {
+	for d := from; d <= to; d += every {
+		w.step(t0.Add(d), metricsSnap{}, unreachable, goneStall, 0, goneAfter, nil)
+	}
+}
+
+func TestGoneBreaksTheLivenessDeadlock(t *testing.T) {
+	t0 := time.Now()
+	w := newWatcher()
+
+	// The engine has been serving, then wedges and its container is killed.
+	w.step(t0, serving, nil, goneStall, 0, gone, nil)
+	outage(w, t0, 10*time.Second, 2*time.Minute, 30*time.Second, gone)
+	if hung, _, _ := w.Hung(); !hung {
+		t.Fatal("an unreachable engine past stall_sec must still be declared hung")
+	}
+
+	// The replacement loads for the better part of an hour, serving nothing.
+	outage(w, t0, 3*time.Minute, engLoad, 5*time.Minute, gone)
+
+	// Its HTTP port finally opens, startupProbe passes, and liveness reads
+	// /healthz for the first time in an hour. It must not find a 503.
+	if hung, state, reason := w.Hung(); hung {
+		t.Fatalf("a latched 503 kills the replacement on sight (state=%s): %s", state, reason)
+	}
+}
+
+// The control. Without the reset the deadlock is real, so the test above is
+// actually exercising the fix rather than passing for some unrelated reason.
+func TestWithoutGoneTheDeadlockIsReal(t *testing.T) {
+	t0 := time.Now()
+	w := newWatcher()
+
+	w.step(t0, serving, nil, goneStall, 0, 0, nil)
+	outage(w, t0, 10*time.Second, engLoad, 5*time.Minute, 0) // gone disabled
+
+	if hung, _, _ := w.Hung(); !hung {
+		t.Fatal("with gone_sec disabled the watcher is expected to stay latched; " +
+			"if this stopped being true, TestGoneBreaksTheLivenessDeadlock no longer proves anything")
+	}
+}
+
+// Detection must not be weakened: between stall_sec and gone_sec an
+// unreachable engine is still a hang, which is the window a liveness kill
+// actually lands in.
+func TestGoneDoesNotShortCircuitTheHangVerdict(t *testing.T) {
+	t0 := time.Now()
+	w := newWatcher()
+
+	w.step(t0, serving, nil, goneStall, 0, gone, nil)
+
+	// The outage clock starts at the first failing poll, not at t0.
+	const begin = time.Second
+	w.step(t0.Add(begin), metricsSnap{}, unreachable, goneStall, 0, gone, nil)
+	for _, since := range []time.Duration{
+		goneStall + time.Second,
+		5 * time.Minute,
+		gone - time.Minute,
+	} {
+		w.step(t0.Add(begin+since), metricsSnap{}, unreachable, goneStall, 0, gone, nil)
+		if hung, state, reason := w.Hung(); !hung {
+			t.Fatalf("%s into the outage the engine must still be hung, got state=%s: %s",
+				dur(since), state, reason)
+		}
+	}
+}
+
+// Once reset, further unreachable polls stay healthy and keep saying why. A
+// plain "startup" here would make an engine that is simply gone look like one
+// that has never been up, which is the signal an operator needs.
+func TestGoneStateSurvivesUntilAScrapeSucceeds(t *testing.T) {
+	t0 := time.Now()
+	w := newWatcher()
+
+	w.step(t0, serving, nil, goneStall, 0, gone, nil)
+	outage(w, t0, time.Second, gone+time.Minute, time.Minute, gone)
+
+	for _, at := range []time.Duration{gone + 2*time.Minute, 2 * gone} {
+		w.step(t0.Add(at), metricsSnap{}, unreachable, goneStall, 0, gone, nil)
+		hung, state, reason := w.Hung()
+		if hung {
+			t.Fatalf("after the reset the watcher must stay healthy, got 503 at %s: %s", dur(at), reason)
+		}
+		if state != "gone" {
+			t.Fatalf("at %s want state gone (so the outage is still visible), got %s: %s", dur(at), state, reason)
+		}
+	}
+}
+
+// A successful scrape clears it, and the replacement earns a fresh warm-up
+// grace -- it is loading a model from scratch, exactly as a first start does.
+func TestGoneClearedByASuccessfulScrape(t *testing.T) {
+	t0 := time.Now()
+	w := newWatcher()
+
+	w.step(t0, serving, nil, goneStall, 0, gone, nil)
+	outage(w, t0, time.Second, gone+time.Minute, time.Minute, gone)
+
+	back := t0.Add(engLoad)
+	w.step(back, serving, nil, goneStall, warmup, gone, nil)
+	if _, state, reason := w.Hung(); state == "gone" {
+		t.Fatalf("a successful scrape must clear the gone state, got %s: %s", state, reason)
+	}
+
+	// Stalled right after coming back: held by the grace period, not acted on.
+	w.step(back.Add(goneStall+time.Second), metricsSnap{tp: 100, haveTP: true, running: 1},
+		nil, goneStall, warmup, gone, func() bool { return false })
+	if hung, state, reason := w.Hung(); hung {
+		t.Fatalf("the replacement must get its own warm-up grace (state=%s): %s", state, reason)
+	}
+}
+
+func TestGoneSecConfig(t *testing.T) {
+	base := defaultHot()
+	if base.GoneSec != 1800 {
+		t.Errorf("默认 GoneSec = %d, 想要 1800(改默认值请同步 deploy/configmap.yaml 与 sglang chart)", base.GoneSec)
+	}
+	if base.GoneSec <= base.StallSec {
+		t.Errorf("gone_sec(%ds)必须大于 stall_sec(%ds),否则判死和复位会撞在同一轮", base.GoneSec, base.StallSec)
+	}
+
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// A missing key renders as 0 (an older ConfigMap, or helm --reuse-values).
+	if got := loadHot(write("zero.json", `{"stall_sec": 300}`), base); got.GoneSec != base.GoneSec {
+		t.Errorf("缺 gone_sec 应回落默认值,得 %d", got.GoneSec)
+	}
+
+	// A stall_sec above the default gone_sec must still leave room between them,
+	// or no hang verdict could ever reach /healthz.
+	got := loadHot(write("bigstall.json", `{"stall_sec": 3600, "gone_sec": 1800}`), base)
+	if got.GoneSec <= got.StallSec {
+		t.Errorf("stall_sec=%ds 时 gone_sec 应被抬到它之上,得 %ds", got.StallSec, got.GoneSec)
+	}
+}

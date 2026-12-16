@@ -26,7 +26,9 @@ verdict to the kubelet through the mechanism Kubernetes already has for this.
 Every poll scrapes `/metrics` and evaluates, in priority order:
 
 1. **`/metrics` reachability** — unreachable (the engine's HTTP layer is gone)
-   for longer than `stall_sec` → hang.
+   for longer than `stall_sec` → hang; for longer than `gone_sec` → the engine
+   is *gone* rather than hung, and the watcher resets to the startup exemption
+   below. See [A long outage is not a hang](#a-long-outage-is-not-a-hang).
 2. **`token_progress` grew** — the sum of the engine's token counters is higher
    than last poll → it is working, healthy.
 3. **Log fast path** — progress frozen for at least `log_stall_sec` *and* the
@@ -107,6 +109,33 @@ gets restarted**. The binary is a static Go executable that restarts in under a
 second and uses around 10Mi in practice, so the usual grace period is ample —
 but do not set its memory limit too tight (64Mi is a reasonable floor).
 
+### A long outage is not a hang
+
+The hang state has exactly one exit: a successful `/metrics` scrape. That is
+fine for a hang, where the engine is up and merely stuck, but not for an engine
+that is *gone* -- and the two are indistinguishable from the outside, because
+both look like a refused connection.
+
+It matters because `/healthz` usually backs the engine container's
+`livenessProbe`. If the watcher keeps answering 503 while a replacement engine
+loads its model, liveness reads that 503 the moment the engine's port opens and
+kills it -- before it is warm enough to serve the one scrape that would clear
+the state. The next attempt repeats, once per model load, indefinitely. Only a
+human restarting the sidecar breaks the loop, and nothing about the pod looks
+wrong in the meantime.
+
+So after `gone_sec` of unreachability the watcher stops calling it a hang and
+drops back to the startup exemption: `/healthz` returns 200 and `startupProbe`
+owns the decision again, which is the probe that should own a loading engine.
+Detection is not weakened -- whatever this sidecar could do about a hang it did
+`stall_sec` into the outage, long before `gone_sec`. The state is reported as
+`gone` until a scrape succeeds, so an engine that is genuinely missing still
+reads differently from one that has never been up.
+
+`warmup_sec` does not cover this: it is measured from `readyAt`, which is only
+set by a successful scrape, so an engine the watcher has never seen has no
+grace period to inherit.
+
 ## Configuration
 
 Environment variables (fixed at startup):
@@ -129,6 +158,7 @@ needs one.
 | `stall_sec` | 30 | how long progress may stay frozen before a hang is declared |
 | `metrics_timeout_sec` | 10 | `/metrics` scrape timeout |
 | `warmup_sec` | 600 | grace period after ready during which hangs are logged, not acted on |
+| `gone_sec` | 1800 | how long `/metrics` may stay unreachable before the engine is treated as gone and the watcher resets to the startup exemption; always raised above `stall_sec` |
 | `active_probe_enabled` | `true` | ask the engine before declaring a hang |
 | `active_probe_path` | `/health_generate` | probe path; for vLLM use `/v1/completions` |
 | `active_probe_method` | `GET` | `GET` or `POST` |
