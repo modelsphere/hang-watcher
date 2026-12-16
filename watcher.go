@@ -169,8 +169,12 @@ type watcher struct {
 	// Set when a long outage made us drop back to the startup-exempt state, and
 	// held until a scrape succeeds. Without it the next poll would report a
 	// plain "startup", and an engine that is simply gone would be indis-
-	// tinguishable on /healthz from one that has never been up.
-	sawGone bool
+	// tinguishable on /healthz from one that has never been up. goneSince keeps
+	// the outage start, because the reset clears firstFail: without it /healthz
+	// would report the same fixed string for an engine missing ten hours as for
+	// one missing thirty-one minutes.
+	sawGone   bool
+	goneSince time.Time
 
 	// Warm-up grace period. A zero readyAt means the engine has never been
 	// ready; warmup is refreshed from config each poll, see the top of step().
@@ -300,7 +304,11 @@ func (w *watcher) step(now time.Time, m metricsSnap, fetchErr error, stall, warm
 	if fetchErr != nil {
 		if !w.started {
 			if w.sawGone {
-				w.set(false, "gone", "引擎消失后已回到启动豁免:/metrics 仍不可达,由 startupProbe 接管")
+				// The state string stays "gone" so the log is not repeated every
+				// poll; the body carries the growing duration, which is what a
+				// monitoring client reads.
+				w.set(false, "gone", "引擎已消失 "+dur(now.Sub(w.goneSince))+
+					":/metrics 仍不可达,已回到启动豁免")
 			} else {
 				w.set(false, "startup", "启动中:/metrics 暂不可达(startupProbe 兜)")
 			}
@@ -326,8 +334,27 @@ func (w *watcher) step(now time.Time, m metricsSnap, fetchErr error, stall, warm
 		// startupProbe, which is the probe that owns a loading engine. Detection
 		// is not weakened: anything this sidecar could do about a hang it has
 		// already done, stall_sec ago and gone_sec before this point.
-		if gone > 0 && out >= gone {
-			w.started, w.haveBaseline, w.firstFail, w.probeFails = false, false, time.Time{}, 0
+		//
+		// Only a connection-level failure counts. engineAnswered() holds for a
+		// non-200 or a timeout, which prove the engine is up and merely
+		// unscrapeable -- resetting there would stop this sidecar watching for
+		// the life of the pod, since re-arming needs a scrape to succeed and the
+		// startupProbe that would otherwise take over is long since disabled.
+		// A loading engine has no listener at all, so it refuses connections;
+		// an engine that answers but cannot be scraped is wedged, and wedged is
+		// what this sidecar exists to restart.
+		//
+		// The clamp repeats loadHot's: that one returns the defaults untouched
+		// when the ConfigMap is missing or unparseable, and running on env vars
+		// alone is supported, so GONE_SEC=20 against stall_sec=30 would reset
+		// before any verdict could reach /healthz. Enforcing it here covers
+		// every caller.
+		if gone > 0 && gone <= stall {
+			gone = 2 * stall
+		}
+		if gone > 0 && out >= gone && !engineAnswered(fetchErr) {
+			w.started, w.haveBaseline, w.probeFails = false, false, 0
+			w.goneSince, w.firstFail = w.firstFail, time.Time{}
 			w.readyAt, w.sawGone = time.Time{}, true // a replacement earns its own warm-up grace
 			w.set(false, "gone", "引擎 /metrics 已消失 "+dur(out)+":按「实例已不在」处理,回到启动豁免")
 			return
@@ -339,7 +366,7 @@ func (w *watcher) step(now time.Time, m metricsSnap, fetchErr error, stall, warm
 	}
 	w.firstFail = time.Time{}
 	if !w.started {
-		w.started, w.sawGone = true, false
+		w.started, w.sawGone, w.goneSince = true, false, time.Time{}
 		w.readyAt = now // first successful scrape = ready; the grace period starts here
 	}
 

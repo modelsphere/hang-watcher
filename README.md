@@ -26,9 +26,10 @@ verdict to the kubelet through the mechanism Kubernetes already has for this.
 Every poll scrapes `/metrics` and evaluates, in priority order:
 
 1. **`/metrics` reachability** — unreachable (the engine's HTTP layer is gone)
-   for longer than `stall_sec` → hang; for longer than `gone_sec` → the engine
-   is *gone* rather than hung, and the watcher resets to the startup exemption
-   below. See [A long outage is not a hang](#a-long-outage-is-not-a-hang).
+   for longer than `stall_sec` → hang; refusing connections for longer than
+   `gone_sec` → the engine is *gone* rather than hung, and the watcher resets to
+   the startup exemption below. See
+   [A long outage is not a hang](#a-long-outage-is-not-a-hang).
 2. **`token_progress` grew** — the sum of the engine's token counters is higher
    than last poll → it is working, healthy.
 3. **Log fast path** — progress frozen for at least `log_stall_sec` *and* the
@@ -124,8 +125,18 @@ the state. The next attempt repeats, once per model load, indefinitely. Only a
 human restarting the sidecar breaks the loop, and nothing about the pod looks
 wrong in the meantime.
 
-So after `gone_sec` of unreachability the watcher stops calling it a hang and
-drops back to the startup exemption: `/healthz` returns 200 and `startupProbe`
+Only a **connection-level** failure counts -- refused, no route, DNS. A non-200
+or a scrape timeout proves the engine's HTTP layer is up and merely
+unscrapeable, which is wedged rather than gone, and wedged is what this sidecar
+exists to restart. The distinction matters because re-arming needs a successful
+scrape: applied to an engine that answers but cannot be scraped, the reset would
+hand the decision to a `startupProbe` that Kubernetes disabled when the
+container first started, and nothing would restart the engine or raise the state
+again. A loading engine has no listener at all, so it refuses connections, which
+is exactly the case the reset is for.
+
+So after `gone_sec` of connection-level unreachability the watcher stops calling
+it a hang and drops back to the startup exemption: `/healthz` returns 200 and `startupProbe`
 owns the decision again, which is the probe that should own a loading engine.
 Detection is not weakened -- whatever this sidecar could do about a hang it did
 `stall_sec` into the outage, long before `gone_sec`. The state is reported as
@@ -158,7 +169,7 @@ needs one.
 | `stall_sec` | 30 | how long progress may stay frozen before a hang is declared |
 | `metrics_timeout_sec` | 10 | `/metrics` scrape timeout |
 | `warmup_sec` | 600 | grace period after ready during which hangs are logged, not acted on |
-| `gone_sec` | 1800 | how long `/metrics` may stay unreachable before the engine is treated as gone and the watcher resets to the startup exemption; always raised above `stall_sec` |
+| `gone_sec` | 1800 | how long `/metrics` may stay *connection-level* unreachable before the engine is treated as gone and the watcher resets to the startup exemption; a non-200 or timeout stays a hang. Always raised above `stall_sec` |
 | `active_probe_enabled` | `true` | ask the engine before declaring a hang |
 | `active_probe_path` | `/health_generate` | probe path; for vLLM use `/v1/completions` |
 | `active_probe_method` | `GET` | `GET` or `POST` |

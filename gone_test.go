@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -170,5 +172,79 @@ func TestGoneSecConfig(t *testing.T) {
 	got := loadHot(write("bigstall.json", `{"stall_sec": 3600, "gone_sec": 1800}`), base)
 	if got.GoneSec <= got.StallSec {
 		t.Errorf("stall_sec=%ds 时 gone_sec 应被抬到它之上,得 %ds", got.StallSec, got.GoneSec)
+	}
+}
+
+// An engine that answers but cannot be scraped is wedged, not gone. Resetting
+// there would be worse than the deadlock this file fixes: re-arming needs a
+// successful scrape, and the startupProbe that would otherwise take over is
+// disabled by Kubernetes once the container has started, so /healthz would
+// answer 200 for the life of the pod with nobody watching.
+func TestGoneIgnoresAnEngineThatStillAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"non-200", &httpErr{404}},            // an upgrade moved /metrics
+		{"timeout", context.DeadlineExceeded}, // the metrics handler is wedged
+		{"wrapped timeout", fmt.Errorf("scrape: %w", context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t0 := time.Now()
+			w := newWatcher()
+			w.step(t0, serving, nil, goneStall, 0, gone, nil)
+			for d := time.Second; d <= 2*gone; d += 5 * time.Minute {
+				w.step(t0.Add(d), metricsSnap{}, tc.err, goneStall, 0, gone, nil)
+			}
+			hung, state, reason := w.Hung()
+			if state == "gone" {
+				t.Fatalf("an engine answering %v is not gone: %s", tc.err, reason)
+			}
+			if !hung {
+				t.Fatalf("it is wedged and must stay a hang (state=%s): %s", state, reason)
+			}
+		})
+	}
+}
+
+// loadHot clamps gone_sec above stall_sec, but it returns the defaults
+// untouched when the ConfigMap is missing or unparseable, and running on env
+// vars alone is a supported mode. step must enforce the same invariant, or the
+// reset would fire before any verdict could reach /healthz.
+func TestGoneClampedAgainstStallInStep(t *testing.T) {
+	const tooSmall = 20 * time.Second // below goneStall (60s), as GONE_SEC=20 would be
+	t0 := time.Now()
+	w := newWatcher()
+
+	w.step(t0, serving, nil, goneStall, 0, tooSmall, nil)
+	w.step(t0.Add(time.Second), metricsSnap{}, unreachable, goneStall, 0, tooSmall, nil)
+	w.step(t0.Add(goneStall+2*time.Second), metricsSnap{}, unreachable, goneStall, 0, tooSmall, nil)
+
+	if hung, state, reason := w.Hung(); !hung {
+		t.Fatalf("an unreachable engine past stall_sec must still be declared hung "+
+			"even when gone_sec was configured below it (state=%s): %s", state, reason)
+	}
+}
+
+// The reset clears firstFail, so the outage duration has to be kept separately
+// or /healthz reports the same fixed string however long the engine is missing.
+func TestGoneReportsHowLongItHasBeenMissing(t *testing.T) {
+	t0 := time.Now()
+	w := newWatcher()
+
+	w.step(t0, serving, nil, goneStall, 0, gone, nil)
+	outage(w, t0, time.Second, gone+time.Minute, time.Minute, gone)
+
+	seen := map[string]bool{}
+	for _, at := range []time.Duration{gone + 10*time.Minute, gone + 10*time.Hour} {
+		w.step(t0.Add(at), metricsSnap{}, unreachable, goneStall, 0, gone, nil)
+		_, state, reason := w.Hung()
+		if state != "gone" {
+			t.Fatalf("at %s want state gone, got %s: %s", dur(at), state, reason)
+		}
+		if seen[reason] {
+			t.Fatalf("the reported reason must grow with the outage, got %q twice", reason)
+		}
+		seen[reason] = true
 	}
 }

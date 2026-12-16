@@ -26,8 +26,10 @@ data:
   #                      filling out -- while a restart costs a full model load.
   #                      Re-armed when the engine restarts (counters go
   #                      backwards). Set 1 to effectively disable.
-  # gone_sec           : how long /metrics may stay unreachable before the
-  #                      engine is treated as gone rather than hung. The
+  # gone_sec           : how long /metrics may refuse connections before the
+  #                      engine is treated as gone rather than hung. A non-200
+  #                      or a scrape timeout does not count: the engine is
+  #                      answering, so it is wedged, not gone. The
   #                      watcher then resets to its startup exemption, so
   #                      /healthz answers 200 and startupProbe owns the
   #                      decision again. Without this the hang state can only

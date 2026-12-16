@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -292,7 +293,7 @@ func main() {
 		if fi, err := os.Stat(configFile); err == nil && fi.ModTime() != lastMtime {
 			lastMtime = fi.ModTime()
 			hot = loadHot(configFile, defaults)
-			log.Printf("配置热更:poll=%ds stall=%ds timeout=%ds warmup=%ds 主动探测=%s 日志确认=%s", hot.PollIntervalSec, hot.StallSec, hot.MetricsTimeoutSec, hot.WarmupSec, probeDesc(hot), logDesc(hot))
+			log.Printf("配置热更:poll=%ds stall=%ds timeout=%ds warmup=%ds gone=%ds 主动探测=%s 日志确认=%s", hot.PollIntervalSec, hot.StallSec, hot.MetricsTimeoutSec, hot.WarmupSec, hot.GoneSec, probeDesc(hot), logDesc(hot))
 			// 这两个值是启动时捕获进 watcher 的,不像其它配置那样每轮从 hot 现取 ——
 			// 不在这里重新灌一遍,改 ConfigMap 就只会改变上面那行日志、不改变行为,
 			// 运维看着"配置热更"以为生效了其实没有。log_file / log_hang_pattern 确实
@@ -395,6 +396,26 @@ func fetchMetrics(client *http.Client, base string, timeout time.Duration) (stri
 type httpErr struct{ code int }
 
 func (e *httpErr) Error() string { return "HTTP " + strconv.Itoa(e.code) }
+
+// engineAnswered reports whether the engine's HTTP layer responded to a scrape
+// that nonetheless failed. Both cases prove the process is there:
+//
+//   - a non-200 -- an upgrade moved /metrics, or auth was turned on;
+//   - a timeout -- the metrics handler itself is wedged.
+//
+// Only a connection-level failure (refused, no route, DNS) means the process is
+// gone, and only that may reset the watcher. The distinction matters because the
+// reset needs a successful scrape to re-arm: applied to an engine that is up but
+// unscrapeable, it would hand the decision to a startupProbe that Kubernetes
+// already disabled when the container first started, and nothing would ever
+// restart the engine or raise the state again.
+func engineAnswered(err error) bool {
+	var he *httpErr
+	if errors.As(err, &he) {
+		return true
+	}
+	return os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded)
+}
 
 // logDesc:日志快判配置的一行摘要(供启动/热更日志)。
 func logDesc(h hotConfig) string {
