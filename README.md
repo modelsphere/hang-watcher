@@ -147,6 +147,19 @@ reads differently from one that has never been up.
 set by a successful scrape, so an engine the watcher has never seen has no
 grace period to inherit.
 
+Two consequences worth knowing before you tune it:
+
+- **`gone_sec` is not "no extra kills".** The outage clock runs from the first
+  failed scrape and is only cleared by a successful one, so it accumulates
+  across container restarts. An engine whose load is shorter than `gone_sec`
+  still ends the loop, but not on the first attempt: each kill adds its load
+  time to the same outage until the threshold is reached. A ten-minute load
+  against the default 1800 converges after about three.
+- **If you use this sidecar for monitoring rather than liveness,** an alert
+  keyed on the 503 resolves itself after `gone_sec`, because the verdict is no
+  longer a hang. The `gone` state and its growing duration remain on
+  `/healthz`; key the alert on those instead.
+
 ## Configuration
 
 Environment variables (fixed at startup):

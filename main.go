@@ -412,7 +412,11 @@ func (e *httpErr) Error() string { return "HTTP " + strconv.Itoa(e.code) }
 //   - a timeout -- the metrics handler itself is wedged.
 //
 // Only a connection-level failure (refused, no route, DNS) means the process is
-// gone, and only that may reset the watcher. The distinction matters because the
+// gone, and only that may reset the watcher. A reset or EOF after the accept is
+// counted with them, even though a listener did answer: there is no way to tell
+// it from a half-open socket the kernel kept after the process died, and an
+// engine that accepts and then hangs up on every scrape for gone_sec is not
+// serving anyone either. The distinction matters because the
 // reset needs a successful scrape to re-arm: applied to an engine that is up but
 // unscrapeable, it would hand the decision to a startupProbe that Kubernetes
 // already disabled when the container first started, and nothing would ever

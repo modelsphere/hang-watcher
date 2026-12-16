@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -261,5 +263,48 @@ func TestGoneSecClampedOnTheEnvPath(t *testing.T) {
 	}
 	if d.GoneSec <= d.StallSec {
 		t.Errorf("gone_sec(%ds) must stay above stall_sec(%ds)", d.GoneSec, d.StallSec)
+	}
+}
+
+// The synthetic errors above pin the classification; this pins it against what
+// fetchMetrics actually returns, which is the part that can break silently. If
+// a Go release or a change in here stops a client timeout from satisfying
+// os.IsTimeout, a wedged engine starts being reset to 200 for the life of the
+// pod -- the regression the gone/hang split exists to prevent, with nothing to
+// say so.
+func TestEngineAnsweredAgainstRealClientErrors(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+		_, _ = w.Write([]byte("sglang:token_progress 1\n"))
+	}))
+	defer slow.Close()
+	notFound := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	defer notFound.Close()
+	// A server that is closed before use: nothing is listening on its address,
+	// so a dial there is refused -- the one case that means the engine is gone.
+	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	refusedURL := closed.URL
+	closed.Close()
+
+	client := &http.Client{}
+	for _, tc := range []struct {
+		name     string
+		url      string
+		timeout  time.Duration
+		answered bool
+	}{
+		{"scrape timeout: the handler is wedged, the engine is up", slow.URL, 50 * time.Millisecond, true},
+		{"non-200: /metrics moved or needs auth, the engine is up", notFound.URL, 2 * time.Second, true},
+		{"connection refused: no listener, the engine is gone", refusedURL, 2 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := fetchMetrics(client, tc.url, tc.timeout)
+			if err == nil {
+				t.Fatal("want a failed scrape, got none")
+			}
+			if got := engineAnswered(err); got != tc.answered {
+				t.Errorf("engineAnswered(%T %v) = %v, want %v", err, err, got, tc.answered)
+			}
+		})
 	}
 }
