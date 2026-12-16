@@ -248,3 +248,18 @@ func TestGoneReportsHowLongItHasBeenMissing(t *testing.T) {
 		seen[reason] = true
 	}
 }
+
+// The env-var path must honour the same invariant, or the startup log prints a
+// gone_sec that step does not use. loadHot cannot cover it: with no ConfigMap
+// it returns defaultHot()'s struct untouched.
+func TestGoneSecClampedOnTheEnvPath(t *testing.T) {
+	t.Setenv("GONE_SEC", "20")
+	t.Setenv("STALL_SEC", "30")
+	d := defaultHot()
+	if d.GoneSec != 60 {
+		t.Errorf("GONE_SEC=20 against STALL_SEC=30 should be raised to 2*stall=60, got %d", d.GoneSec)
+	}
+	if d.GoneSec <= d.StallSec {
+		t.Errorf("gone_sec(%ds) must stay above stall_sec(%ds)", d.GoneSec, d.StallSec)
+	}
+}

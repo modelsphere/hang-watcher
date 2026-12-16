@@ -76,7 +76,7 @@ type hotConfig struct {
 }
 
 func defaultHot() hotConfig {
-	return hotConfig{
+	c := hotConfig{
 		// 这一组默认值 = 2026-09-08 在测试集群上用 SIGSTOP 造真 hang、逐项调参
 		// 实测出来的:从 hang 发生到调用方连接被切断 420s+ -> 50s。构成大致是
 		//   stall 30 + poll <=5 + 主动探测 5 + kubelet liveness 2x5 + preStop/退出。
@@ -115,6 +115,14 @@ func defaultHot() hotConfig {
 		ActiveProbeMethod:     "GET",
 		ActiveProbeTimeoutSec: 5,
 	}
+	// Hold loadHot's gone_sec > stall_sec invariant on the env-var path too.
+	// With no ConfigMap loadHot returns this struct untouched, so without this
+	// an out-of-range GONE_SEC would be logged as configured while step quietly
+	// used something else -- the effective value has to be the logged one.
+	if c.GoneSec <= c.StallSec {
+		c.GoneSec = 2 * c.StallSec
+	}
+	return c
 }
 
 // loadHot:从 JSON 文件读覆盖(缺字段用默认)。文件不存在/坏 → 返回默认(不报错,首启即用默认)。
