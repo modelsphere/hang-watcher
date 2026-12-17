@@ -7,10 +7,29 @@ import (
 	"time"
 )
 
+// defaultHot reads every one of these from the environment, so a test that
+// asserts a default value is only testing the machine it runs on unless they
+// are cleared first. envInt/envOr treat an empty string as unset, and t.Setenv
+// restores the previous value when the test ends.
+//
+// Why a helper rather than clearing the one key a test looks at: the keys are
+// read in one function, so the next knob added there would silently reintroduce
+// the problem in every test that forgot it.
+func clearHotEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"POLL_INTERVAL_SEC", "STALL_SEC", "METRICS_TIMEOUT_SEC", "WARMUP_SEC",
+		"GONE_SEC", "LOG_FILE", "LOG_HANG_PATTERN", "LOG_WINDOW_SEC", "LOG_STALL_SEC",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
 // 钉住实测调优出来的那一组默认值。改动它们是有意为之才对 —— 这个测试的作用是让「无意的漂移」
 // 变成一次红色,而不是等到某天生产上重启时间莫名其妙变长(或者 stall 被调小导致误杀)。
 // 三处必须一致:这里、deploy/configmap.yaml、sglang chart 的 hangWatcher.config。
 func TestDefaults(t *testing.T) {
+	clearHotEnv(t)
 	d := defaultHot()
 	for _, c := range []struct {
 		name string
@@ -45,6 +64,7 @@ func TestDefaults(t *testing.T) {
 
 // loadHot 的健壮性。ConfigMap 是模板渲染出来的,不能假设它总是完整、总是合法。
 func TestLoadHot(t *testing.T) {
+	clearHotEnv(t)
 	base := defaultHot()
 	dir := t.TempDir()
 	write := func(name, body string) string {

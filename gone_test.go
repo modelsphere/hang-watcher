@@ -147,6 +147,7 @@ func TestGoneClearedByASuccessfulScrape(t *testing.T) {
 }
 
 func TestGoneSecConfig(t *testing.T) {
+	clearHotEnv(t)
 	base := defaultHot()
 	if base.GoneSec != 1800 {
 		t.Errorf("默认 GoneSec = %d, 想要 1800(改默认值请同步 deploy/configmap.yaml 与 sglang chart)", base.GoneSec)
@@ -304,6 +305,7 @@ func TestNonPositiveGoneSecMeansTheDefaultOnBothPaths(t *testing.T) {
 // alone leaves it green. Using a base value no default or clamp can produce at
 // least keeps it from passing on a coincidence.
 func TestLoadHotKeepsDefaultsForAbsentKeys(t *testing.T) {
+	clearHotEnv(t)
 	base := defaultHot()
 	base.GoneSec = 4242 // a value no default or clamp could produce
 	p := filepath.Join(t.TempDir(), "absent.json")

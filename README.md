@@ -160,6 +160,11 @@ Two consequences worth knowing before you tune it:
   still ends the loop, but not on the first attempt: each kill adds its load
   time to the same outage until the threshold is reached. A ten-minute load
   against the default 1800 converges after about three.
+- **Point `ENGINE_URL` at localhost or the pod IP, not a Service name.** A name
+  that fails to resolve is a connection-level failure, so it is counted with
+  refusals: an engine that is up behind `gone_sec` of broken DNS would be reset
+  to the startup exemption rather than restarted. The sidecar is meant to scrape
+  the engine in its own pod, where there is nothing to resolve.
 - **If you use this sidecar for monitoring rather than liveness,** an alert
   keyed on the 503 resolves itself after `gone_sec`, because the verdict is no
   longer a hang. The `gone` state and its growing duration remain on
@@ -171,7 +176,7 @@ Environment variables (fixed at startup):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ENGINE_URL` | `http://127.0.0.1:8050` | the local engine |
+| `ENGINE_URL` | `http://127.0.0.1:8050` | the local engine. Keep it on localhost or the pod IP -- see the note under [A long outage is not a hang](#a-long-outage-is-not-a-hang) about name resolution |
 | `LISTEN` | `:9090` | where `/healthz` is served |
 | `CONFIG_FILE` | `/etc/hang-watcher/config.json` | ConfigMap mount point |
 | `LOG_FILE` | *(unset)* | engine log path or glob; unset disables the log fast path |
