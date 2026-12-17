@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -48,6 +49,14 @@ type hotConfig struct {
 	// counters go backwards). Set 1 to effectively disable.
 	WarmupSec int `json:"warmup_sec"`
 
+	// How long the engine's /metrics may stay unreachable before the engine is
+	// treated as gone rather than hung. At that point the watcher drops back to
+	// the startup-exempt state, so /healthz reports healthy again and
+	// startupProbe owns the decision. Must exceed stall_sec; see the reset in
+	// watcher.go's step() for why holding a hang verdict indefinitely can
+	// deadlock the engine this sidecar watches.
+	GoneSec int `json:"gone_sec"`
+
 	// 日志快判(可选,默认关):配了 log_file 才启用。progress 停滞 >= log_stall_sec(默认 30s)
 	// 【且】引擎日志最近 log_window_sec 内出现过 log_hang_pattern → 直接判 hang,不必等满
 	// stall_sec(60s)。两个独立信号叠加,置信度够,判定更快。
@@ -66,8 +75,13 @@ type hotConfig struct {
 	ActiveProbeTimeoutSec int    `json:"active_probe_timeout_sec"` // 主动探测超时(生成可能比抓 metrics 慢)
 }
 
+// Named because it is now referenced twice: as the env fallback and as what a
+// non-positive GONE_SEC resolves to. deploy/configmap.yaml and the sglang
+// chart carry the same number; TestGoneSecConfig fails if this one moves.
+const defaultGoneSec = 1800
+
 func defaultHot() hotConfig {
-	return hotConfig{
+	c := hotConfig{
 		// 这一组默认值 = 2026-09-08 在测试集群上用 SIGSTOP 造真 hang、逐项调参
 		// 实测出来的:从 hang 发生到调用方连接被切断 420s+ -> 50s。构成大致是
 		//   stall 30 + poll <=5 + 主动探测 5 + kubelet liveness 2x5 + preStop/退出。
@@ -83,7 +97,13 @@ func defaultHot() hotConfig {
 		// minutes forty of life for a ~27-minute reload. Missing a hang during
 		// these ten minutes is the cheaper mistake: readiness still takes the pod
 		// out of the endpoints, only the restart waits.
-		WarmupSec:      envInt("WARMUP_SEC", 600),
+		WarmupSec: envInt("WARMUP_SEC", 600),
+		// 1800s: long enough that it can only fire after a restart has plainly
+		// failed to bring the engine back -- a liveness kill lands ~10s after the
+		// hang verdict, so a healthy loop never reaches it -- and short enough to
+		// clear before a slow engine finishes loading and arms liveness again.
+		// The engine that prompted this took 59 minutes to load.
+		GoneSec:        envInt("GONE_SEC", defaultGoneSec),
 		LogFile:        envOr("LOG_FILE", ""),
 		LogHangPattern: envOr("LOG_HANG_PATTERN", ""),
 		LogWindowSec:   envInt("LOG_WINDOW_SEC", 120),
@@ -100,6 +120,24 @@ func defaultHot() hotConfig {
 		ActiveProbeMethod:     "GET",
 		ActiveProbeTimeoutSec: 5,
 	}
+	// Both of loadHot's gone_sec rules, held on the env-var path too. With no
+	// ConfigMap loadHot returns this struct untouched, so without them an
+	// out-of-range GONE_SEC would be logged as configured while step quietly
+	// used something else -- the effective value has to be the logged one.
+	//
+	// Non-positive first, and before the clamp rather than after: every other
+	// knob here reads a non-positive value as "use the default", and GONE_SEC=0
+	// is what someone reaching for an off switch writes. Clamping it instead
+	// would hand them 2*stall_sec -- 60s on the defaults, the most aggressive
+	// setting reachable, and 30x away from what the same 0 means in a
+	// ConfigMap. There is no off switch; set it very large.
+	if c.GoneSec <= 0 {
+		c.GoneSec = defaultGoneSec
+	}
+	if c.GoneSec <= c.StallSec {
+		c.GoneSec = 2 * c.StallSec
+	}
+	return c
 }
 
 // loadHot:从 JSON 文件读覆盖(缺字段用默认)。文件不存在/坏 → 返回默认(不报错,首启即用默认)。
@@ -129,6 +167,16 @@ func loadHot(path string, base hotConfig) hotConfig {
 	// Write 1 to actually disable it.
 	if cur.WarmupSec <= 0 {
 		cur.WarmupSec = base.WarmupSec
+	}
+	if cur.GoneSec <= 0 {
+		cur.GoneSec = base.GoneSec
+	}
+	// gone_sec at or below stall_sec would reset the state in the same poll that
+	// declares the hang, so no verdict could ever reach /healthz. Raise it rather
+	// than falling back to the default, which a large stall_sec would still sit
+	// above (ours runs at 600).
+	if cur.GoneSec <= cur.StallSec {
+		cur.GoneSec = 2 * cur.StallSec
 	}
 	if cur.ActiveProbePath == "" {
 		cur.ActiveProbePath = base.ActiveProbePath
@@ -233,7 +281,7 @@ func main() {
 	if fi, err := os.Stat(configFile); err == nil {
 		lastMtime = fi.ModTime() // 预置:首轮不再冗余重读,「热更」日志只在真改动时出
 	}
-	log.Printf("初始配置:poll=%ds stall=%ds timeout=%ds warmup=%ds 主动探测=%s 日志确认=%s", hot.PollIntervalSec, hot.StallSec, hot.MetricsTimeoutSec, hot.WarmupSec, probeDesc(hot), logDesc(hot))
+	log.Printf("初始配置:poll=%ds stall=%ds timeout=%ds warmup=%ds gone=%ds 主动探测=%s 日志确认=%s", hot.PollIntervalSec, hot.StallSec, hot.MetricsTimeoutSec, hot.WarmupSec, hot.GoneSec, probeDesc(hot), logDesc(hot))
 
 	// 日志二次确认(log_file 配了才启)。pattern/路径是启动期固定的,不参与热更 ——
 	// 换路径要滚 pod;窗口 log_window_sec 也在启动时定,想热调再说(改一行即可)。
@@ -268,7 +316,7 @@ func main() {
 		if fi, err := os.Stat(configFile); err == nil && fi.ModTime() != lastMtime {
 			lastMtime = fi.ModTime()
 			hot = loadHot(configFile, defaults)
-			log.Printf("配置热更:poll=%ds stall=%ds timeout=%ds warmup=%ds 主动探测=%s 日志确认=%s", hot.PollIntervalSec, hot.StallSec, hot.MetricsTimeoutSec, hot.WarmupSec, probeDesc(hot), logDesc(hot))
+			log.Printf("配置热更:poll=%ds stall=%ds timeout=%ds warmup=%ds gone=%ds 主动探测=%s 日志确认=%s", hot.PollIntervalSec, hot.StallSec, hot.MetricsTimeoutSec, hot.WarmupSec, hot.GoneSec, probeDesc(hot), logDesc(hot))
 			// 这两个值是启动时捕获进 watcher 的,不像其它配置那样每轮从 hot 现取 ——
 			// 不在这里重新灌一遍,改 ConfigMap 就只会改变上面那行日志、不改变行为,
 			// 运维看着"配置热更"以为生效了其实没有。log_file / log_hang_pattern 确实
@@ -305,7 +353,8 @@ func main() {
 		}
 		restartsBefore := w.engineRestarts()
 		w.step(time.Now(), snap, err, time.Duration(hot.StallSec)*time.Second,
-			time.Duration(hot.WarmupSec)*time.Second, makeActiveProbe(client, engineURL, hot))
+			time.Duration(hot.WarmupSec)*time.Second, time.Duration(hot.GoneSec)*time.Second,
+			makeActiveProbe(client, engineURL, hot))
 
 		if e, known := w.Engine(); known && e.Source != lastSource {
 			// Logged on change only. observed is the one worth a warning: its id
@@ -370,6 +419,38 @@ func fetchMetrics(client *http.Client, base string, timeout time.Duration) (stri
 type httpErr struct{ code int }
 
 func (e *httpErr) Error() string { return "HTTP " + strconv.Itoa(e.code) }
+
+// engineAnswered reports whether the engine's HTTP layer responded to a scrape
+// that nonetheless failed. Both cases prove the process is there:
+//
+//   - a non-200 -- an upgrade moved /metrics, or auth was turned on;
+//   - a timeout -- the metrics handler itself is wedged.
+//
+// A timeout is counted here even when it is the dial that ran out of time
+// (a dropped SYN, an unroutable address), which is not literally an answer.
+// That is deliberate: the two are indistinguishable from this side, and
+// guessing wrong in this direction only keeps the outage a hang, which is the
+// state that still gets the engine restarted. A sidecar scraping an engine
+// over localhost sees ECONNREFUSED from a loading engine, so the case the
+// reset exists for is not affected.
+//
+// Only a connection-level failure (refused, DNS) means the process is
+// gone, and only that may reset the watcher. A reset or EOF after the accept is
+// counted with them, even though a listener did answer: there is no way to tell
+// it from a half-open socket the kernel kept after the process died, and an
+// engine that accepts and then hangs up on every scrape for gone_sec is not
+// serving anyone either. The distinction matters because the
+// reset needs a successful scrape to re-arm: applied to an engine that is up but
+// unscrapeable, it would hand the decision to a startupProbe that Kubernetes
+// already disabled when the container first started, and nothing would ever
+// restart the engine or raise the state again.
+func engineAnswered(err error) bool {
+	var he *httpErr
+	if errors.As(err, &he) {
+		return true
+	}
+	return os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded)
+}
 
 // logDesc:日志快判配置的一行摘要(供启动/热更日志)。
 func logDesc(h hotConfig) string {

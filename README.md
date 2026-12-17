@@ -26,7 +26,10 @@ verdict to the kubelet through the mechanism Kubernetes already has for this.
 Every poll scrapes `/metrics` and evaluates, in priority order:
 
 1. **`/metrics` reachability** — unreachable (the engine's HTTP layer is gone)
-   for longer than `stall_sec` → hang.
+   for longer than `stall_sec` → hang; refusing connections for longer than
+   `gone_sec` → the engine is *gone* rather than hung, and the watcher resets to
+   the startup exemption below. See
+   [A long outage is not a hang](#a-long-outage-is-not-a-hang).
 2. **`token_progress` grew** — the sum of the engine's token counters is higher
    than last poll → it is working, healthy.
 3. **Log fast path** — progress frozen for at least `log_stall_sec` *and* the
@@ -107,13 +110,73 @@ gets restarted**. The binary is a static Go executable that restarts in under a
 second and uses around 10Mi in practice, so the usual grace period is ample —
 but do not set its memory limit too tight (64Mi is a reasonable floor).
 
+### A long outage is not a hang
+
+The hang state has exactly one exit: a successful `/metrics` scrape. That is
+fine for a hang, where the engine is up and merely stuck, but not for an engine
+that is *gone* -- and the two are indistinguishable from the outside, because
+both look like a refused connection.
+
+It matters because `/healthz` usually backs the engine container's
+`livenessProbe`. If the watcher keeps answering 503 while a replacement engine
+loads its model, liveness reads that 503 the moment the engine's port opens and
+kills it -- before it is warm enough to serve the one scrape that would clear
+the state. The next attempt repeats, once per model load, indefinitely. Only a
+human restarting the sidecar breaks the loop, and nothing about the pod looks
+wrong in the meantime.
+
+Only a **connection-level** failure counts -- refused, DNS. A non-200
+or a scrape timeout proves the engine's HTTP layer is up and merely
+unscrapeable, which is wedged rather than gone, and wedged is what this sidecar
+exists to restart. The distinction matters because re-arming needs a successful
+scrape: applied to an engine that answers but cannot be scraped, the reset would
+hand the decision to a `startupProbe` that Kubernetes disabled when the
+container first started, and nothing would restart the engine or raise the state
+again. A loading engine has no listener at all, so it refuses connections, which
+is exactly the case the reset is for.
+
+A *dial* timeout -- a dropped SYN, an unroutable address -- is counted with the
+answers rather than with the refusals, even though nothing answered. It cannot be
+told apart from a wedged handler from this side, and erring that way only keeps
+the outage a hang, which is the state that still restarts the engine.
+
+So after `gone_sec` of connection-level unreachability the watcher stops calling
+it a hang and drops back to the startup exemption: `/healthz` returns 200 and `startupProbe`
+owns the decision again, which is the probe that should own a loading engine.
+Detection is not weakened -- whatever this sidecar could do about a hang it did
+`stall_sec` into the outage, long before `gone_sec`. The state is reported as
+`gone` until a scrape succeeds, so an engine that is genuinely missing still
+reads differently from one that has never been up.
+
+`warmup_sec` does not cover this: it is measured from `readyAt`, which is only
+set by a successful scrape, so an engine the watcher has never seen has no
+grace period to inherit.
+
+Three consequences worth knowing before you tune it:
+
+- **`gone_sec` is not "no extra kills".** The outage clock runs from the first
+  failed scrape and is only cleared by a successful one, so it accumulates
+  across container restarts. An engine whose load is shorter than `gone_sec`
+  still ends the loop, but not on the first attempt: each kill adds its load
+  time to the same outage until the threshold is reached. A ten-minute load
+  against the default 1800 converges after about three.
+- **Point `ENGINE_URL` at localhost or the pod IP, not a Service name.** A name
+  that fails to resolve is a connection-level failure, so it is counted with
+  refusals: an engine that is up behind `gone_sec` of broken DNS would be reset
+  to the startup exemption rather than restarted. The sidecar is meant to scrape
+  the engine in its own pod, where there is nothing to resolve.
+- **If you use this sidecar for monitoring rather than liveness,** an alert
+  keyed on the 503 resolves itself after `gone_sec`, because the verdict is no
+  longer a hang. The `gone` state and its growing duration remain on
+  `/healthz`; key the alert on those instead.
+
 ## Configuration
 
 Environment variables (fixed at startup):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ENGINE_URL` | `http://127.0.0.1:8050` | the local engine |
+| `ENGINE_URL` | `http://127.0.0.1:8050` | the local engine. Keep it on localhost or the pod IP -- see the note under [A long outage is not a hang](#a-long-outage-is-not-a-hang) about name resolution |
 | `LISTEN` | `:9090` | where `/healthz` is served |
 | `CONFIG_FILE` | `/etc/hang-watcher/config.json` | ConfigMap mount point |
 | `LOG_FILE` | *(unset)* | engine log path or glob; unset disables the log fast path |
@@ -129,6 +192,7 @@ needs one.
 | `stall_sec` | 30 | how long progress may stay frozen before a hang is declared |
 | `metrics_timeout_sec` | 10 | `/metrics` scrape timeout |
 | `warmup_sec` | 600 | grace period after ready during which hangs are logged, not acted on |
+| `gone_sec` | 1800 | how long `/metrics` may stay *connection-level* unreachable before the engine is treated as gone and the watcher resets to the startup exemption; a non-200 or timeout stays a hang. Always raised above `stall_sec`; zero or negative means this default, so there is no off switch -- set it very large |
 | `active_probe_enabled` | `true` | ask the engine before declaring a hang |
 | `active_probe_path` | `/health_generate` | probe path; for vLLM use `/v1/completions` |
 | `active_probe_method` | `GET` | `GET` or `POST` |

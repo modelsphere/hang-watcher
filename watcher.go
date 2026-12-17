@@ -166,6 +166,16 @@ type watcher struct {
 	started      bool      // 拿到过一次成功 /metrics(启动期豁免:未 started 一律健康)
 	firstFail    time.Time // 引擎连续无响应起点(零值=当前可达)
 
+	// Set when a long outage made us drop back to the startup-exempt state, and
+	// held until a scrape succeeds. Without it the next poll would report a
+	// plain "startup", and an engine that is simply gone would be indis-
+	// tinguishable on /healthz from one that has never been up. goneSince keeps
+	// the outage start, because the reset clears firstFail: without it /healthz
+	// would report the same fixed string for an engine missing ten hours as for
+	// one missing thirty-one minutes.
+	sawGone   bool
+	goneSince time.Time
+
 	// Warm-up grace period. A zero readyAt means the engine has never been
 	// ready; warmup is refreshed from config each poll, see the top of step().
 	readyAt time.Time
@@ -280,7 +290,7 @@ func (w *watcher) Hung() (bool, string, string) {
 // probe 是【可选】的主动探测(nil=关):仅在被动逻辑将判 stall-hang 时调用 —— 主动打一下引擎
 // (如 GET /health_generate),通了就认为引擎仍存活、不判 hang(对齐 monitor 的『杀前确认』,减少
 // running>0 停滞的误杀);打不通才坐实 hang。其它分支(空闲/不可达/出词)不触发,不额外加载。
-func (w *watcher) step(now time.Time, m metricsSnap, fetchErr error, stall, warmup time.Duration, probe func() bool) {
+func (w *watcher) step(now time.Time, m metricsSnap, fetchErr error, stall, warmup, gone time.Duration, probe func() bool) {
 	w.warmup = warmup
 	if w.noteEngine(now, m, fetchErr == nil) {
 		// The engine was replaced. Start over as if the sidecar had just come
@@ -293,7 +303,15 @@ func (w *watcher) step(now time.Time, m metricsSnap, fetchErr error, stall, warm
 	}
 	if fetchErr != nil {
 		if !w.started {
-			w.set(false, "startup", "启动中:/metrics 暂不可达(startupProbe 兜)")
+			if w.sawGone {
+				// The state string stays "gone" so the log is not repeated every
+				// poll; the body carries the growing duration, which is what a
+				// monitoring client reads.
+				w.set(false, "gone", "引擎已消失 "+dur(now.Sub(w.goneSince))+
+					":/metrics 仍不可达,已回到启动豁免")
+			} else {
+				w.set(false, "startup", "启动中:/metrics 暂不可达(startupProbe 兜)")
+			}
 			return
 		}
 		if w.firstFail.IsZero() {
@@ -302,14 +320,61 @@ func (w *watcher) step(now time.Time, m metricsSnap, fetchErr error, stall, warm
 		// 引擎失联期间探不了,计数清零 —— 否则恢复之后日志里的「连续失败 N 次」会把失联
 		// 前后两段拼在一起,读起来像是一直在失败。
 		w.probeFails = 0
-		if now.Sub(w.firstFail) >= stall {
-			w.setHang(now, "unreach-hang", "引擎 /metrics 持续无响应 "+dur(now.Sub(w.firstFail)))
+		out := now.Sub(w.firstFail)
+		// Unreachable for this long is no longer a hang: the process is gone.
+		//
+		// Holding the verdict is what lets this sidecar deadlock the engine it
+		// watches. /healthz backs the engine's livenessProbe, and the only way
+		// out of the hang state is one successful scrape -- which a replacement
+		// cannot produce, because liveness reads the latched 503 and kills it as
+		// soon as its port opens, before it is warm enough to serve /metrics.
+		// Every restart then repeats, once per model load, forever.
+		//
+		// Dropping back to the startup-exempt state hands the decision to
+		// startupProbe, which is the probe that owns a loading engine. Detection
+		// is not weakened: anything this sidecar could do about a hang it has
+		// already done, stall_sec ago and gone_sec before this point.
+		//
+		// Only a connection-level failure counts. engineAnswered() holds for a
+		// non-200 or a timeout, which prove the engine is up and merely
+		// unscrapeable -- resetting there would stop this sidecar watching for
+		// the life of the pod, since re-arming needs a scrape to succeed and the
+		// startupProbe that would otherwise take over is long since disabled.
+		// A loading engine has no listener at all, so it refuses connections;
+		// an engine that answers but cannot be scraped is wedged, and wedged is
+		// what this sidecar exists to restart.
+		//
+		// The clamp repeats loadHot's: that one returns the defaults untouched
+		// when the ConfigMap is missing or unparseable, and running on env vars
+		// alone is supported, so GONE_SEC=20 against stall_sec=30 would reset
+		// before any verdict could reach /healthz. Enforcing it here covers
+		// every caller.
+		if gone > 0 && gone <= stall {
+			gone = 2 * stall
+		}
+		if gone > 0 && out >= gone && !engineAnswered(fetchErr) {
+			w.started, w.haveBaseline, w.probeFails = false, false, 0
+			w.goneSince, w.firstFail = w.firstFail, time.Time{}
+			// Clearing readyAt is belt and braces: the grace period a replacement
+			// gets comes from the success path below, which sets readyAt whenever
+			// it finds !started. Nothing observable depends on this line -- keep it
+			// so the struct does not carry a timestamp from a process that is gone.
+			w.readyAt, w.sawGone = time.Time{}, true
+			w.set(false, "gone", "引擎 /metrics 已消失 "+dur(out)+":按「实例已不在」处理,回到启动豁免")
+			return
+		}
+		if out >= stall {
+			w.setHang(now, "unreach-hang", "引擎 /metrics 持续无响应 "+dur(out))
 		} // 未超 stall:保持上次裁决(短暂抖动不误杀)
 		return
 	}
 	w.firstFail = time.Time{}
 	if !w.started {
-		w.started = true
+		// sawGone/goneSince are belt and braces here too: they are only read while
+		// !started, and the one place that sets sawGone sets started=false with it,
+		// so no reachable state has both. Clearing them keeps that an invariant of
+		// the code rather than of the current branch layout.
+		w.started, w.sawGone, w.goneSince = true, false, time.Time{}
 		w.readyAt = now // first successful scrape = ready; the grace period starts here
 	}
 

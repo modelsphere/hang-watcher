@@ -3,14 +3,82 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
+
+// Every environment variable defaultHot reads. Kept in step with the source by
+// TestClearHotEnvCoversEveryDefaultHotKnob rather than by remembering to.
+var hotEnvKeys = []string{
+	"POLL_INTERVAL_SEC", "STALL_SEC", "METRICS_TIMEOUT_SEC", "WARMUP_SEC",
+	"GONE_SEC", "LOG_FILE", "LOG_HANG_PATTERN", "LOG_WINDOW_SEC", "LOG_STALL_SEC",
+}
+
+// defaultHot reads all of those from the environment, so a test that asserts a
+// default value is only testing the machine it runs on unless they are cleared
+// first. envInt/envOr read an empty string as unset, and t.Setenv puts the
+// previous value back when the test ends.
+//
+// Why a helper rather than clearing the one key a test looks at: it puts the
+// list in one place, where a single test can check it against defaultHot. The
+// helper alone would not have closed the gap -- a knob added to defaultHot and
+// not to hotEnvKeys reopens it, in one place instead of several.
+func clearHotEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range hotEnvKeys {
+		t.Setenv(k, "")
+	}
+}
+
+// hotEnvKeys is hand-written, so a knob added to defaultHot and forgotten here
+// silently hands the default assertions back to the environment -- the drift
+// the helper is meant to stop. Deriving the keys from the source makes skipping
+// that update fail here instead.
+func TestClearHotEnvCoversEveryDefaultHotKnob(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("cannot read main.go, so this check proves nothing: %v", err)
+	}
+	start := strings.Index(string(src), "func defaultHot()")
+	if start < 0 {
+		t.Fatal("defaultHot not found in main.go: this check proves nothing")
+	}
+	body := string(src)[start:]
+	if end := strings.Index(body, "\n}\n"); end >= 0 {
+		body = body[:end]
+	}
+
+	read := map[string]bool{}
+	for _, m := range regexp.MustCompile(`env(?:Int|Or)\("([A-Z_]+)"`).FindAllStringSubmatch(body, -1) {
+		read[m[1]] = true
+	}
+	if len(read) == 0 {
+		t.Fatal("no env lookups found in defaultHot: the pattern stopped matching, so this check proves nothing")
+	}
+
+	cleared := map[string]bool{}
+	for _, k := range hotEnvKeys {
+		cleared[k] = true
+	}
+	for k := range read {
+		if !cleared[k] {
+			t.Errorf("defaultHot reads %s, clearHotEnv does not clear it -- add it to hotEnvKeys", k)
+		}
+	}
+	for k := range cleared {
+		if !read[k] {
+			t.Errorf("clearHotEnv clears %s, which defaultHot no longer reads", k)
+		}
+	}
+}
 
 // 钉住实测调优出来的那一组默认值。改动它们是有意为之才对 —— 这个测试的作用是让「无意的漂移」
 // 变成一次红色,而不是等到某天生产上重启时间莫名其妙变长(或者 stall 被调小导致误杀)。
 // 三处必须一致:这里、deploy/configmap.yaml、sglang chart 的 hangWatcher.config。
 func TestDefaults(t *testing.T) {
+	clearHotEnv(t)
 	d := defaultHot()
 	for _, c := range []struct {
 		name string
@@ -45,6 +113,7 @@ func TestDefaults(t *testing.T) {
 
 // loadHot 的健壮性。ConfigMap 是模板渲染出来的,不能假设它总是完整、总是合法。
 func TestLoadHot(t *testing.T) {
+	clearHotEnv(t)
 	base := defaultHot()
 	dir := t.TempDir()
 	write := func(name, body string) string {
