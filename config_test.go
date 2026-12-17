@@ -3,25 +3,74 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
 
-// defaultHot reads every one of these from the environment, so a test that
-// asserts a default value is only testing the machine it runs on unless they
-// are cleared first. envInt/envOr treat an empty string as unset, and t.Setenv
-// restores the previous value when the test ends.
+// Every environment variable defaultHot reads. Kept in step with the source by
+// TestClearHotEnvCoversEveryDefaultHotKnob rather than by remembering to.
+var hotEnvKeys = []string{
+	"POLL_INTERVAL_SEC", "STALL_SEC", "METRICS_TIMEOUT_SEC", "WARMUP_SEC",
+	"GONE_SEC", "LOG_FILE", "LOG_HANG_PATTERN", "LOG_WINDOW_SEC", "LOG_STALL_SEC",
+}
+
+// defaultHot reads all of those from the environment, so a test that asserts a
+// default value is only testing the machine it runs on unless they are cleared
+// first. envInt/envOr read an empty string as unset, and t.Setenv puts the
+// previous value back when the test ends.
 //
-// Why a helper rather than clearing the one key a test looks at: the keys are
-// read in one function, so the next knob added there would silently reintroduce
-// the problem in every test that forgot it.
+// Why a helper rather than clearing the one key a test looks at: it puts the
+// list in one place, where a single test can check it against defaultHot. The
+// helper alone would not have closed the gap -- a knob added to defaultHot and
+// not to hotEnvKeys reopens it, in one place instead of several.
 func clearHotEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{
-		"POLL_INTERVAL_SEC", "STALL_SEC", "METRICS_TIMEOUT_SEC", "WARMUP_SEC",
-		"GONE_SEC", "LOG_FILE", "LOG_HANG_PATTERN", "LOG_WINDOW_SEC", "LOG_STALL_SEC",
-	} {
+	for _, k := range hotEnvKeys {
 		t.Setenv(k, "")
+	}
+}
+
+// hotEnvKeys is hand-written, so a knob added to defaultHot and forgotten here
+// silently hands the default assertions back to the environment -- the drift
+// the helper is meant to stop. Deriving the keys from the source makes skipping
+// that update fail here instead.
+func TestClearHotEnvCoversEveryDefaultHotKnob(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("cannot read main.go, so this check proves nothing: %v", err)
+	}
+	start := strings.Index(string(src), "func defaultHot()")
+	if start < 0 {
+		t.Fatal("defaultHot not found in main.go: this check proves nothing")
+	}
+	body := string(src)[start:]
+	if end := strings.Index(body, "\n}\n"); end >= 0 {
+		body = body[:end]
+	}
+
+	read := map[string]bool{}
+	for _, m := range regexp.MustCompile(`env(?:Int|Or)\("([A-Z_]+)"`).FindAllStringSubmatch(body, -1) {
+		read[m[1]] = true
+	}
+	if len(read) == 0 {
+		t.Fatal("no env lookups found in defaultHot: the pattern stopped matching, so this check proves nothing")
+	}
+
+	cleared := map[string]bool{}
+	for _, k := range hotEnvKeys {
+		cleared[k] = true
+	}
+	for k := range read {
+		if !cleared[k] {
+			t.Errorf("defaultHot reads %s, clearHotEnv does not clear it -- add it to hotEnvKeys", k)
+		}
+	}
+	for k := range cleared {
+		if !read[k] {
+			t.Errorf("clearHotEnv clears %s, which defaultHot no longer reads", k)
+		}
 	}
 }
 

@@ -152,7 +152,7 @@ reads differently from one that has never been up.
 set by a successful scrape, so an engine the watcher has never seen has no
 grace period to inherit.
 
-Two consequences worth knowing before you tune it:
+Three consequences worth knowing before you tune it:
 
 - **`gone_sec` is not "no extra kills".** The outage clock runs from the first
   failed scrape and is only cleared by a successful one, so it accumulates
