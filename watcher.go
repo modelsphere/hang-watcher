@@ -355,7 +355,11 @@ func (w *watcher) step(now time.Time, m metricsSnap, fetchErr error, stall, warm
 		if gone > 0 && out >= gone && !engineAnswered(fetchErr) {
 			w.started, w.haveBaseline, w.probeFails = false, false, 0
 			w.goneSince, w.firstFail = w.firstFail, time.Time{}
-			w.readyAt, w.sawGone = time.Time{}, true // a replacement earns its own warm-up grace
+			// Clearing readyAt is belt and braces: the grace period a replacement
+			// gets comes from the success path below, which sets readyAt whenever
+			// it finds !started. Nothing observable depends on this line -- keep it
+			// so the struct does not carry a timestamp from a process that is gone.
+			w.readyAt, w.sawGone = time.Time{}, true
 			w.set(false, "gone", "引擎 /metrics 已消失 "+dur(out)+":按「实例已不在」处理,回到启动豁免")
 			return
 		}
@@ -366,6 +370,10 @@ func (w *watcher) step(now time.Time, m metricsSnap, fetchErr error, stall, warm
 	}
 	w.firstFail = time.Time{}
 	if !w.started {
+		// sawGone/goneSince are belt and braces here too: they are only read while
+		// !started, and the one place that sets sawGone sets started=false with it,
+		// so no reachable state has both. Clearing them keeps that an invariant of
+		// the code rather than of the current branch layout.
 		w.started, w.sawGone, w.goneSince = true, false, time.Time{}
 		w.readyAt = now // first successful scrape = ready; the grace period starts here
 	}

@@ -187,7 +187,7 @@ needs one.
 | `stall_sec` | 30 | how long progress may stay frozen before a hang is declared |
 | `metrics_timeout_sec` | 10 | `/metrics` scrape timeout |
 | `warmup_sec` | 600 | grace period after ready during which hangs are logged, not acted on |
-| `gone_sec` | 1800 | how long `/metrics` may stay *connection-level* unreachable before the engine is treated as gone and the watcher resets to the startup exemption; a non-200 or timeout stays a hang. Always raised above `stall_sec` |
+| `gone_sec` | 1800 | how long `/metrics` may stay *connection-level* unreachable before the engine is treated as gone and the watcher resets to the startup exemption; a non-200 or timeout stays a hang. Always raised above `stall_sec`; zero or negative means this default, so there is no off switch -- set it very large |
 | `active_probe_enabled` | `true` | ask the engine before declaring a hang |
 | `active_probe_path` | `/health_generate` | probe path; for vLLM use `/v1/completions` |
 | `active_probe_method` | `GET` | `GET` or `POST` |

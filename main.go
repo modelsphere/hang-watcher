@@ -75,6 +75,11 @@ type hotConfig struct {
 	ActiveProbeTimeoutSec int    `json:"active_probe_timeout_sec"` // 主动探测超时(生成可能比抓 metrics 慢)
 }
 
+// Named because it is now referenced twice: as the env fallback and as what a
+// non-positive GONE_SEC resolves to. deploy/configmap.yaml and the sglang
+// chart carry the same number; TestGoneSecConfig fails if this one moves.
+const defaultGoneSec = 1800
+
 func defaultHot() hotConfig {
 	c := hotConfig{
 		// 这一组默认值 = 2026-09-08 在测试集群上用 SIGSTOP 造真 hang、逐项调参
@@ -98,7 +103,7 @@ func defaultHot() hotConfig {
 		// hang verdict, so a healthy loop never reaches it -- and short enough to
 		// clear before a slow engine finishes loading and arms liveness again.
 		// The engine that prompted this took 59 minutes to load.
-		GoneSec:        envInt("GONE_SEC", 1800),
+		GoneSec:        envInt("GONE_SEC", defaultGoneSec),
 		LogFile:        envOr("LOG_FILE", ""),
 		LogHangPattern: envOr("LOG_HANG_PATTERN", ""),
 		LogWindowSec:   envInt("LOG_WINDOW_SEC", 120),
@@ -115,10 +120,20 @@ func defaultHot() hotConfig {
 		ActiveProbeMethod:     "GET",
 		ActiveProbeTimeoutSec: 5,
 	}
-	// Hold loadHot's gone_sec > stall_sec invariant on the env-var path too.
-	// With no ConfigMap loadHot returns this struct untouched, so without this
-	// an out-of-range GONE_SEC would be logged as configured while step quietly
+	// Both of loadHot's gone_sec rules, held on the env-var path too. With no
+	// ConfigMap loadHot returns this struct untouched, so without them an
+	// out-of-range GONE_SEC would be logged as configured while step quietly
 	// used something else -- the effective value has to be the logged one.
+	//
+	// Non-positive first, and before the clamp rather than after: every other
+	// knob here reads a non-positive value as "use the default", and GONE_SEC=0
+	// is what someone reaching for an off switch writes. Clamping it instead
+	// would hand them 2*stall_sec -- 60s on the defaults, the most aggressive
+	// setting reachable, and 30x away from what the same 0 means in a
+	// ConfigMap. There is no off switch; set it very large.
+	if c.GoneSec <= 0 {
+		c.GoneSec = defaultGoneSec
+	}
 	if c.GoneSec <= c.StallSec {
 		c.GoneSec = 2 * c.StallSec
 	}

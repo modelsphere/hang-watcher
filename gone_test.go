@@ -164,9 +164,22 @@ func TestGoneSecConfig(t *testing.T) {
 		return p
 	}
 
-	// A missing key renders as 0 (an older ConfigMap, or helm --reuse-values).
-	if got := loadHot(write("zero.json", `{"stall_sec": 300}`), base); got.GoneSec != base.GoneSec {
-		t.Errorf("缺 gone_sec 应回落默认值,得 %d", got.GoneSec)
+	// An absent key keeps the default twice over: loadHot unmarshals onto a copy
+	// of base, and the <=0 guard below would restore it anyway. Asserting it here
+	// passes with either one deleted, so the outcome is pinned in
+	// TestLoadHotKeepsDefaultsForAbsentKeys and this case is not repeated.
+	//
+	// What the guard owns is an explicit zero or negative, which is what an
+	// older chart renders for "leave it alone" and what someone reaching for an
+	// off switch writes. It has to resolve to the default, not to the clamp's
+	// 2*stall_sec: with stall_sec at 300 that would be 600, and with the
+	// defaults 60 -- the most aggressive setting there is, handed to someone
+	// trying to disable the thing.
+	for _, body := range []string{`{"stall_sec": 300, "gone_sec": 0}`, `{"stall_sec": 300, "gone_sec": -1}`} {
+		if got := loadHot(write("zero"+body, body), base); got.GoneSec != base.GoneSec {
+			t.Errorf("%s 应回落默认值 %ds,得 %ds(2*stall=%ds 说明走的是夹逼)",
+				body, base.GoneSec, got.GoneSec, 2*got.StallSec)
+		}
 	}
 
 	// A stall_sec above the default gone_sec must still leave room between them,
@@ -263,6 +276,42 @@ func TestGoneSecClampedOnTheEnvPath(t *testing.T) {
 	}
 	if d.GoneSec <= d.StallSec {
 		t.Errorf("gone_sec(%ds) must stay above stall_sec(%ds)", d.GoneSec, d.StallSec)
+	}
+}
+
+// Zero has to mean the same thing whichever way it arrives. The ConfigMap path
+// reads it as "use the default"; the env path used to fall through to the clamp
+// and answer 2*stall_sec, so GONE_SEC=0 -- an off switch that does not exist --
+// produced 60s, the most aggressive setting reachable and 30x from what the
+// same 0 means in a ConfigMap.
+func TestNonPositiveGoneSecMeansTheDefaultOnBothPaths(t *testing.T) {
+	for _, v := range []string{"0", "-1"} {
+		func() {
+			t.Setenv("GONE_SEC", v)
+			t.Setenv("STALL_SEC", "30")
+			if d := defaultHot(); d.GoneSec != defaultGoneSec {
+				t.Errorf("GONE_SEC=%s 应回落默认值 %ds,得 %ds(2*stall=60 说明走的是夹逼)",
+					v, defaultGoneSec, d.GoneSec)
+			}
+		}()
+	}
+}
+
+// An absent gone_sec must leave the default standing -- the path every
+// deployment is on until the chart renders the key. Two things deliver that
+// (loadHot starts at `cur := base`, and the <=0 guard would restore it), so
+// this pins the outcome and cannot say which line produced it; removing either
+// alone leaves it green. Using a base value no default or clamp can produce at
+// least keeps it from passing on a coincidence.
+func TestLoadHotKeepsDefaultsForAbsentKeys(t *testing.T) {
+	base := defaultHot()
+	base.GoneSec = 4242 // a value no default or clamp could produce
+	p := filepath.Join(t.TempDir(), "absent.json")
+	if err := os.WriteFile(p, []byte(`{"stall_sec": 300}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadHot(p, base); got.GoneSec != 4242 {
+		t.Errorf("缺 gone_sec 时应原样保留 base 的 %ds,得 %ds", base.GoneSec, got.GoneSec)
 	}
 }
 
