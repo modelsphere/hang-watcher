@@ -8,6 +8,8 @@ of; the commit history for them was carried over, but the release tags were not.
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-12-17
+
 ### Fixed
 - **A long engine outage no longer latches `/healthz` 503 forever.** The hang
   state could only be left through a successful `/metrics` scrape, and the
@@ -24,6 +26,21 @@ of; the commit history for them was carried over, but the release tags were not.
   `gone_sec` -- and a non-200 or a scrape timeout is deliberately excluded: the
   engine is answering, so it is wedged rather than gone. Observed on an engine
   with a 59-minute model load.
+
+## [0.1.28] - 2026-10-28
+
+### Fixed
+- **The published `linux/arm64` image carried an amd64 binary** and could not
+  start on arm64 nodes: the Dockerfile hardcoded `GOARCH=amd64`, so every image
+  of the multi-platform build was compiled for amd64. `GOARCH` now comes from
+  `TARGETARCH`, which buildx sets per platform; a plain `docker build` leaves it
+  empty and Go builds for the host, as before.
+
+### Added
+- A release check that each published image actually carries a binary built for
+  its own platform, so this cannot regress silently.
+
+## [0.1.27] - 2026-10-16
 
 ### Added
 - **`GET /engine`: which engine instance is running and when it started**, for
@@ -45,7 +62,6 @@ of; the commit history for them was carried over, but the release tags were not.
   poll.
 - CI on every pull request: `gofmt`, `go vet`, `go test`, both smoke tests and
   a docker build, plus a gate for the license text and committed credentials.
-- Dependabot for the GitHub Actions, which are pinned to commit SHAs.
 - `NOTICE`.
 
 ### Removed
@@ -166,7 +182,10 @@ of; the commit history for them was carried over, but the release tags were not.
 - First release: the sidecar, `/healthz`, metrics-based liveness, hot-reloaded
   configuration, and deployment examples.
 
-[Unreleased]: https://github.com/modelsphere/hang-watcher/compare/0.1.26...HEAD
+[Unreleased]: https://github.com/modelsphere/hang-watcher/compare/0.1.29...HEAD
+[0.1.29]: https://github.com/modelsphere/hang-watcher/compare/0.1.28...0.1.29
+[0.1.28]: https://github.com/modelsphere/hang-watcher/compare/0.1.27...0.1.28
+[0.1.27]: https://github.com/modelsphere/hang-watcher/compare/0.1.26...0.1.27
 [0.1.26]: https://github.com/modelsphere/hang-watcher/compare/0.1.25...0.1.26
 [0.1.25]: https://github.com/modelsphere/hang-watcher/compare/0.1.24...0.1.25
 [0.1.24]: https://github.com/modelsphere/hang-watcher/releases/tag/0.1.24
